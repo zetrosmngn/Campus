@@ -9,6 +9,7 @@ let firebaseAuth = null;
 let firestore = null;
 let firebaseReady = false;
 let isAdmin = false;
+let authMode = 'user';
 let publicReports = [];
 let ownReports = [];
 let adminReports = [];
@@ -65,7 +66,13 @@ function initFirebase() {
           const adminDoc = await firestore.collection('admins').doc(user.uid).get();
           isAdmin = adminDoc.exists;
         } catch (error) {
+          console.error('Gagal memeriksa status admin:', error);
           isAdmin = false;
+        }
+        if (authMode === 'admin' && !isAdmin) {
+          await firebaseAuth.signOut();
+          showToast('Akun ini tidak memiliki akses admin. Gunakan akun admin yang terdaftar.');
+          return;
         }
         if (isAdmin) subscribeAdminReports();
         else subscribeOwnReports(user.uid);
@@ -76,7 +83,8 @@ function initFirebase() {
 
       mergeReports();
       if (document.getElementById('authModal').classList.contains('open')) {
-        renderMainAuthForm();
+        if (user) closeAuthModal();
+        else renderMainAuthForm(authMode === 'admin' ? 'admin-signin' : 'user-chooser');
       }
     });
   } catch (error) {
@@ -157,8 +165,11 @@ function rejectNote(item) {
   return `<p class="reject-note">Alasan penolakan: ${escapeHtml(item.rejectReason)}</p>`;
 }
 
-function renderMainAuthForm(mode = 'chooser') {
+function renderMainAuthForm(mode = 'user-chooser') {
   const box = document.getElementById('authBox');
+  const isAdminLogin = mode === 'admin-signin';
+  const signingUp = mode === 'user-signup';
+  const showChooser = mode === 'user-chooser';
   const setupNotice = firebaseReady ? '' : `
     <div class="auth-notice">
       Login belum aktif. Isi konfigurasi Firebase di <strong>firebase-config.js</strong>,
@@ -176,36 +187,37 @@ function renderMainAuthForm(mode = 'chooser') {
     </button>
   `;
 
-  if (mode === 'chooser') {
+  if (showChooser) {
     box.innerHTML = `
-      <h3 class="auth-box-title">Login ke CampusTrace</h3>
-      <p class="auth-box-sub">Pilih cara untuk masuk atau buat akun baru.</p>
+      <h3 class="auth-box-title">Login pengguna</h3>
+      <p class="auth-box-sub">Masuk atau buat akun untuk mengelola laporanmu.</p>
       ${setupNotice}
       <div class="auth-choice-group">
-        <button type="button" class="btn btn-primary btn-block" onclick="renderMainAuthForm('signin')">Sign in</button>
-        <button type="button" class="btn btn-outline btn-block" onclick="renderMainAuthForm('signup')">Sign up</button>
+        <button type="button" class="btn btn-primary btn-block" onclick="renderMainAuthForm('user-signin')">Login pengguna</button>
+        <button type="button" class="btn btn-outline btn-block" onclick="renderMainAuthForm('user-signup')">Buat akun pengguna</button>
       </div>
       <div class="auth-divider"><span>atau</span></div>
       ${googleButton}
     `;
   } else {
-    const signingUp = mode === 'signup';
+    const backAction = isAdminLogin ? 'closeAuthModal()' : "renderMainAuthForm('user-chooser')";
     box.innerHTML = `
-      <button type="button" class="text-link-btn auth-back-link" onclick="renderMainAuthForm()">&larr; Kembali</button>
-      <h3 class="auth-box-title">${signingUp ? 'Buat akun baru' : 'Sign in'}</h3>
-      <p class="auth-box-sub">${signingUp ? 'Daftar untuk berbagi laporan dengan komunitas.' : 'Masuk ke akun CampusTrace kamu.'}</p>
+      <button type="button" class="text-link-btn auth-back-link" onclick="${backAction}">&larr; ${isAdminLogin ? 'Kembali ke beranda' : 'Kembali'}</button>
+      <h3 class="auth-box-title">${isAdminLogin ? 'Login Admin' : signingUp ? 'Buat akun pengguna' : 'Login pengguna'}</h3>
+      <p class="auth-box-sub">${isAdminLogin ? 'Masuk menggunakan akun yang telah terdaftar sebagai admin.' : signingUp ? 'Daftar untuk berbagi laporan dengan komunitas.' : 'Masuk untuk mengelola laporanmu di CampusTrace.'}</p>
       ${setupNotice}
+      ${isAdminLogin ? '<div class="auth-notice">Halaman ini khusus admin. Akun akan diperiksa sebelum akses diberikan.</div>' : ''}
       <form id="emailAuthForm">
         ${signingUp ? `<div class="form-group"><label for="authName">Nama lengkap</label><input id="authName" type="text" autocomplete="name" required /></div>` : ''}
         <div class="form-group"><label for="authEmail">Email</label><input id="authEmail" type="email" autocomplete="email" required /></div>
         <div class="form-group"><label for="authPassword">Password</label><input id="authPassword" type="password" minlength="6" autocomplete="${signingUp ? 'new-password' : 'current-password'}" required /></div>
-        <button type="submit" class="btn btn-primary btn-block" ${firebaseReady ? '' : 'disabled'}>${signingUp ? 'Sign up' : 'Sign in'}</button>
+        <button type="submit" class="btn btn-primary btn-block" ${firebaseReady ? '' : 'disabled'}>${isAdminLogin ? 'Login Admin' : signingUp ? 'Buat akun' : 'Login pengguna'}</button>
       </form>
       <div class="auth-divider"><span>atau</span></div>
       ${googleButton}
-      <p class="auth-switch">${signingUp ? 'Sudah punya akun?' : 'Belum punya akun?'}
-        <button type="button" class="auth-inline-link" onclick="renderMainAuthForm('${signingUp ? 'signin' : 'signup'}')">${signingUp ? 'Sign in' : 'Sign up'}</button>
-      </p>
+      ${isAdminLogin ? '' : `<p class="auth-switch">${signingUp ? 'Sudah punya akun?' : 'Belum punya akun?'}
+        <button type="button" class="auth-inline-link" onclick="renderMainAuthForm('${signingUp ? 'user-signin' : 'user-signup'}')">${signingUp ? 'Login' : 'Buat akun'}</button>
+      </p>`}
     `;
     document.getElementById('emailAuthForm').addEventListener('submit', async event => {
       event.preventDefault();
@@ -220,7 +232,6 @@ function renderMainAuthForm(mode = 'chooser') {
         } else {
           await firebaseAuth.signInWithEmailAndPassword(email, password);
         }
-        closeAuthModal();
       } catch (error) {
         showToast(authErrorMessage(error));
       }
@@ -233,7 +244,6 @@ async function loginWithGoogle() {
   if (!firebaseReady) return;
   try {
     await firebaseAuth.signInWithPopup(new firebase.auth.GoogleAuthProvider());
-    closeAuthModal();
   } catch (error) {
     showToast(authErrorMessage(error));
   }
@@ -262,7 +272,8 @@ function renderNavbarAuth() {
 
   if (!currentUser) {
     navAuthArea.innerHTML = `
-      <button class="nav-signin-btn" onclick="openAuthModal()">Login</button>
+      <button class="nav-signin-btn" onclick="openAuthModal('user')">Login pengguna</button>
+      <button class="nav-admin-btn" onclick="openAuthModal('admin')">Login admin</button>
       <button class="btn btn-primary btn-sm" onclick="openReportModal()">
         <i data-lucide="plus"></i> Report item
       </button>
@@ -345,8 +356,13 @@ document.addEventListener('click', () => {
   closeDropdown();
 });
 
-function openAuthModal() {
-  renderMainAuthForm('chooser');
+function openAuthModal(mode = 'user') {
+  if (mode === 'admin' && currentUser && isAdmin) {
+    openAdminModal();
+    return;
+  }
+  authMode = mode;
+  renderMainAuthForm(mode === 'admin' ? 'admin-signin' : 'user-chooser');
   document.getElementById('authModal').classList.add('open');
   lucide.createIcons();
 }

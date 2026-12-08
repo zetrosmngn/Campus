@@ -1,0 +1,54 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    // Admin = akun yang UID-nya terdaftar sebagai dokumen di koleksi "admins"
+    function isAdmin() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    function isOwner() {
+      return signedIn() && resource.data.authorUid == request.auth.uid;
+    }
+
+    // Daftar admin: hanya bisa diisi lewat Firebase Console
+    match /admins/{uid} {
+      allow read: if signedIn() && request.auth.uid == uid;
+      allow write: if false;
+    }
+
+    match /reports/{reportId} {
+      // Publik hanya boleh melihat laporan yang sudah disetujui.
+      // Pemilik melihat laporannya sendiri, admin melihat semuanya.
+      allow read: if isAdmin()
+        || isOwner()
+        || resource.data.verification == 'approved';
+
+      // Laporan baru wajib berstatus "pending" (admin boleh langsung "approved")
+      allow create: if signedIn()
+        && request.resource.data.authorUid == request.auth.uid
+        && request.resource.data.status == 'Active'
+        && (request.resource.data.verification == 'pending'
+            || (isAdmin() && request.resource.data.verification == 'approved'));
+
+      // Admin bebas mengubah. Pemilik hanya boleh:
+      //  - mengubah status Active/Returned, atau
+      //  - mengedit isi laporan, dengan syarat verifikasi kembali ke "pending"
+      allow update: if isAdmin()
+        || (isOwner()
+            && request.resource.data.authorUid == resource.data.authorUid
+            && (
+              (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+                && request.resource.data.status in ['Active', 'Returned'])
+              || request.resource.data.verification == 'pending'
+            ));
+
+      allow delete: if isAdmin() || isOwner();
+    }
+  }
+}

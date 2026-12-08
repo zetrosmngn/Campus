@@ -229,6 +229,22 @@ body {
   color: var(--teal-primary);
 }
 
+.nav-admin-btn {
+  border: 1px solid var(--teal-primary);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--teal-primary);
+  font-family: var(--font-sans);
+  font-size: 0.88rem;
+  font-weight: 600;
+  padding: 8px 12px;
+  cursor: pointer;
+}
+
+.nav-admin-btn:hover {
+  background: rgba(11, 110, 105, 0.08);
+}
+
 .profile-menu-wrapper {
   position: relative;
 }

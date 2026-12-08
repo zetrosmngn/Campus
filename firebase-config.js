@@ -1,5 +1,4 @@
-// Firebase Web App config dari Project settings > Your apps > Web app.
-const firebaseConfig = {
+window.FIREBASE_CONFIG = {
   apiKey: "AIzaSyBMAAPXl4uRcuG1GX5TE8bBO2-0ceHjBtM",
   authDomain: "campustrace-c4a40.firebaseapp.com",
   projectId: "campustrace-c4a40",

@@ -1,322 +1,610 @@
 /* =========================================================
-   STATE
+   CampusTrace - versi OOP
+
+   Peta konsep:
+   - Interface      : Interface, IRenderable, IModal, IVerificationState
+   - Abstract class : Report, User, VerificationState, Component, ModalComponent
+   - Inheritance    : LostReport/FoundReport, GuestUser/MemberUser/AdminUser, dll.
+   - Polymorphism   : method yang sama, hasil berbeda (formClass, renderItem, dll.)
+   - Encapsulation  : private field (#) pada class
+   - Mixin          : WithList
+   - Factory        : ReportFactory, VerificationFactory
 ========================================================= */
-let reports = [];
-let currentUser = null;
-let currentReportType = 'LOST';
-let uploadedImageBase64 = '';
-let firebaseAuth = null;
-let firestore = null;
-let firebaseReady = false;
-let isAdmin = false;
-let authMode = 'user';
-let publicReports = [];
-let ownReports = [];
-let adminReports = [];
-let unsubPublic = null;
-let unsubOwn = null;
-let unsubAdmin = null;
-let adminFilter = 'pending';
 
 /* =========================================================
-   INITIALIZATION
+   INTERFACE
+   JavaScript tidak punya "interface" bawaan, jadi kontraknya
+   diperiksa sendiri saat objek dibuat.
 ========================================================= */
-document.addEventListener('DOMContentLoaded', () => {
-  document.getElementById('itemDate').valueAsDate = new Date();
-  renderNavbarAuth();
-  renderReports();
-  updateStats();
-  setupEventListeners();
-  lucide.createIcons();
-  initFirebase();
-});
+class Interface {
+  #name;
+  #methods;
 
-function initFirebase() {
-  const config = window.FIREBASE_CONFIG;
-  const configIsReady = config &&
-    config.apiKey && config.authDomain && config.projectId && config.appId &&
-    !Object.values(config).some(value => String(value).startsWith('ISI_'));
-
-  if (!configIsReady) {
-    renderMainAuthForm();
-    return;
+  constructor(name, methods) {
+    this.#name = name;
+    this.#methods = methods;
   }
 
-  try {
-    if (!firebase.apps.length) firebase.initializeApp(config);
-    firebaseAuth = firebase.auth();
-    firestore = firebase.firestore();
-    firebaseReady = true;
-    subscribePublicReports();
-
-    firebaseAuth.onAuthStateChanged(async user => {
-      currentUser = user ? {
-        uid: user.uid,
-        name: user.displayName || user.email,
-        email: user.email,
-        picture: user.photoURL || '',
-        color: '#0B6E69'
-      } : null;
-
-      isAdmin = false;
-      detachPrivateListeners();
-
-      if (user) {
-        try {
-          const adminDoc = await firestore.collection('admins').doc(user.uid).get();
-          isAdmin = adminDoc.exists;
-        } catch (error) {
-          console.error('Gagal memeriksa status admin:', error);
-          isAdmin = false;
-        }
-        if (authMode === 'admin' && !isAdmin) {
-          await firebaseAuth.signOut();
-          showToast('Akun ini tidak memiliki akses admin. Gunakan akun admin yang terdaftar.');
-          return;
-        }
-        if (isAdmin) subscribeAdminReports();
-        else subscribeOwnReports(user.uid);
-      } else {
-        closeMyReportsModal();
-        closeAdminModal();
-      }
-
-      mergeReports();
-      if (document.getElementById('authModal').classList.contains('open')) {
-        if (user) closeAuthModal();
-        else renderMainAuthForm(authMode === 'admin' ? 'admin-signin' : 'user-chooser');
+  ensureImplementedBy(object) {
+    this.#methods.forEach(method => {
+      if (typeof object[method] !== 'function') {
+        throw new Error(`${object.constructor.name} belum mengimplementasikan ${this.#name}.${method}()`);
       }
     });
-  } catch (error) {
-    console.error('Firebase gagal diinisialisasi:', error);
-    showToast('Firebase gagal diinisialisasi. Periksa firebase-config.js.');
+  }
+}
+
+const IRenderable = new Interface('IRenderable', ['render']);
+const IModal = new Interface('IModal', ['open', 'close', 'isOpen']);
+const IVerificationState = new Interface('IVerificationState', ['canApprove', 'canReject', 'rejectNote']);
+
+/* =========================================================
+   UTILITAS
+========================================================= */
+class Html {
+  static escape(text) {
+    if (!text) return '';
+    const div = document.createElement('div');
+    div.textContent = text;
+    return div.innerHTML;
+  }
+
+  static byId(id) {
+    return document.getElementById(id);
+  }
+}
+
+class Toast {
+  static show(message) {
+    const toast = document.createElement('div');
+    toast.className = 'toast';
+    toast.textContent = message;
+    Html.byId('toastContainer').appendChild(toast);
+    setTimeout(() => toast.remove(), 3500);
+  }
+}
+
+class ImageCompressor {
+  #maxSize;
+  #maxLength;
+
+  constructor(maxSize = 1200, maxLength = 550000) {
+    this.#maxSize = maxSize;
+    this.#maxLength = maxLength;
+  }
+
+  compress(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error('Foto gagal dibaca.'));
+      reader.onload = () => {
+        const image = new Image();
+        image.onerror = () => reject(new Error('Foto tidak valid.'));
+        image.onload = () => this.#draw(image, resolve, reject);
+        image.src = reader.result;
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  #draw(image, resolve, reject) {
+    const scale = Math.min(1, this.#maxSize / Math.max(image.width, image.height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(image.width * scale);
+    canvas.height = Math.round(image.height * scale);
+    canvas.getContext('2d').drawImage(image, 0, 0, canvas.width, canvas.height);
+
+    let compressed = '';
+    for (const quality of [0.75, 0.6, 0.45, 0.3]) {
+      compressed = canvas.toDataURL('image/jpeg', quality);
+      if (compressed.length <= this.#maxLength) break;
+    }
+    if (compressed.length > this.#maxLength) {
+      reject(new Error('Ukuran foto terlalu besar setelah dikompres. Pilih foto yang lebih kecil.'));
+      return;
+    }
+    resolve(compressed);
   }
 }
 
 /* =========================================================
-   LISTENER LAPORAN (PUBLIK / MILIK SENDIRI / ADMIN)
+   STATUS VERIFIKASI (abstract + polymorphism)
 ========================================================= */
-function snapshotError(error) {
-  console.error('Gagal memuat laporan dari Firestore:', error);
-  showToast('Laporan gagal dimuat. Periksa konfigurasi dan Firestore Rules.');
-}
-
-function subscribePublicReports() {
-  unsubPublic = firestore.collection('reports')
-    .where('verification', '==', 'approved')
-    .onSnapshot(snapshot => {
-      publicReports = snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id }));
-      mergeReports();
-    }, snapshotError);
-}
-
-function subscribeOwnReports(uid) {
-  unsubOwn = firestore.collection('reports')
-    .where('authorUid', '==', uid)
-    .onSnapshot(snapshot => {
-      ownReports = snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id }));
-      mergeReports();
-    }, snapshotError);
-}
-
-function subscribeAdminReports() {
-  unsubAdmin = firestore.collection('reports')
-    .onSnapshot(snapshot => {
-      adminReports = snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id }));
-      mergeReports();
-    }, snapshotError);
-}
-
-function detachPrivateListeners() {
-  if (unsubOwn) { unsubOwn(); unsubOwn = null; }
-  if (unsubAdmin) { unsubAdmin(); unsubAdmin = null; }
-  ownReports = [];
-  adminReports = [];
-}
-
-function mergeReports() {
-  const map = new Map();
-  [...publicReports, ...ownReports, ...adminReports].forEach(r => map.set(r.id, r));
-  reports = [...map.values()].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-
-  renderReports();
-  updateStats();
-  renderNavbarAuth();
-  if (currentUser && document.getElementById('myReportsModal').classList.contains('open')) {
-    renderMyReportsList();
+class VerificationState {
+  constructor() {
+    if (new.target === VerificationState) {
+      throw new Error('VerificationState adalah abstract class.');
+    }
+    IVerificationState.ensureImplementedBy(this);
   }
-  if (isAdmin && document.getElementById('adminModal').classList.contains('open')) {
-    renderAdminPanel();
+
+  get key() { throw new Error('Getter key wajib dioverride.'); }
+  get label() { throw new Error('Getter label wajib dioverride.'); }
+  get tabLabel() { return this.label; }
+  get decisionMessage() { return ''; }
+
+  canApprove() { return true; }
+  canReject() { return true; }
+  rejectNote() { return ''; }
+
+  badge() {
+    return `<span class="verif-badge ${this.key}">${this.label}</span>`;
   }
 }
 
-function getVerification(item) {
-  return item.verification || 'pending';
+class PendingState extends VerificationState {
+  get key() { return 'pending'; }
+  get label() { return 'Menunggu verifikasi'; }
+  get tabLabel() { return 'Menunggu'; }
 }
 
-function verificationBadge(item) {
-  const labels = { pending: 'Menunggu verifikasi', approved: 'Terverifikasi', rejected: 'Ditolak' };
-  const v = getVerification(item);
-  return `<span class="verif-badge ${v}">${labels[v]}</span>`;
+class ApprovedState extends VerificationState {
+  get key() { return 'approved'; }
+  get label() { return 'Terverifikasi'; }
+  get tabLabel() { return 'Disetujui'; }
+  get decisionMessage() { return 'Laporan disetujui dan tampil di board.'; }
+  canApprove() { return false; }
 }
 
-function rejectNote(item) {
-  if (getVerification(item) !== 'rejected' || !item.rejectReason) return '';
-  return `<p class="reject-note">Alasan penolakan: ${escapeHtml(item.rejectReason)}</p>`;
+class RejectedState extends VerificationState {
+  get key() { return 'rejected'; }
+  get label() { return 'Ditolak'; }
+  get decisionMessage() { return 'Laporan ditolak.'; }
+  canReject() { return false; }
+
+  rejectNote(reason) {
+    return reason ? `<p class="reject-note">Alasan penolakan: ${Html.escape(reason)}</p>` : '';
+  }
 }
 
-function renderMainAuthForm(mode = 'user-chooser') {
-  const box = document.getElementById('authBox');
-  const isAdminLogin = mode === 'admin-signin';
-  const signingUp = mode === 'user-signup';
-  const showChooser = mode === 'user-chooser';
-  const setupNotice = firebaseReady ? '' : `
-    <div class="auth-notice">
-      Login belum aktif. Isi konfigurasi Firebase di <strong>firebase-config.js</strong>,
-      aktifkan Authentication (Google dan Email/Password), lalu siapkan Firestore.
-    </div>`;
-  const googleButton = `
-    <button type="button" class="google-btn" onclick="loginWithGoogle()" ${firebaseReady ? '' : 'disabled'}>
-      <svg width="18" height="18" viewBox="0 0 24 24">
-        <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"/>
-        <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"/>
-        <path fill="#FBBC05" d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"/>
-        <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"/>
-      </svg>
-      <span>Lanjutkan dengan Google</span>
-    </button>
-  `;
+class VerificationFactory {
+  static #states = [new PendingState(), new ApprovedState(), new RejectedState()];
 
-  if (showChooser) {
-    box.innerHTML = `
-      <h3 class="auth-box-title">Login pengguna</h3>
-      <p class="auth-box-sub">Masuk atau buat akun untuk mengelola laporanmu.</p>
-      ${setupNotice}
-      <div class="auth-choice-group">
-        <button type="button" class="btn btn-primary btn-block" onclick="renderMainAuthForm('user-signin')">Login pengguna</button>
-        <button type="button" class="btn btn-outline btn-block" onclick="renderMainAuthForm('user-signup')">Buat akun pengguna</button>
+  static all() {
+    return this.#states;
+  }
+
+  static from(key) {
+    return this.#states.find(state => state.key === key) || this.#states[0];
+  }
+}
+
+/* =========================================================
+   MODEL LAPORAN (abstract + inheritance + polymorphism)
+========================================================= */
+class Report {
+  #data;
+
+  constructor(data) {
+    if (new.target === Report) {
+      throw new Error('Report adalah abstract class.');
+    }
+    this.#data = data;
+  }
+
+  get id() { return this.#data.id; }
+  get type() { return this.#data.type; }
+  get title() { return this.#data.title; }
+  get category() { return this.#data.category; }
+  get location() { return this.#data.location; }
+  get date() { return this.#data.date; }
+  get description() { return this.#data.description; }
+  get image() { return this.#data.image; }
+  get status() { return this.#data.status; }
+  get authorUid() { return this.#data.authorUid; }
+  get authorName() { return this.#data.authorName; }
+  get authorEmail() { return this.#data.authorEmail; }
+  get createdAt() { return this.#data.createdAt || 0; }
+  get verification() { return this.#data.verification || 'pending'; }
+  get state() { return VerificationFactory.from(this.verification); }
+
+  /** Class CSS tombol tipe di form. Wajib dioverride. */
+  static get formClass() { throw new Error('formClass wajib dioverride.'); }
+
+  verificationBadge() {
+    return this.state.badge();
+  }
+
+  rejectNote() {
+    return this.state.rejectNote(this.#data.rejectReason);
+  }
+
+  matches({ keyword, status, category }) {
+    const matchKeyword =
+      this.title.toLowerCase().includes(keyword) ||
+      this.description.toLowerCase().includes(keyword) ||
+      this.location.toLowerCase().includes(keyword);
+    const matchStatus = status === 'all' || this.type === status;
+    const matchCategory = category === 'All' || this.category === category;
+    return matchKeyword && matchStatus && matchCategory;
+  }
+
+  nextStatus() {
+    return this.status === 'Active' ? 'Returned' : 'Active';
+  }
+
+  toObject() {
+    return { ...this.#data };
+  }
+}
+
+class LostReport extends Report {
+  static get formClass() { return 'active-lost'; }
+}
+
+class FoundReport extends Report {
+  static get formClass() { return 'active-found'; }
+}
+
+class ReportFactory {
+  static classFor(type) {
+    return type === 'LOST' ? LostReport : FoundReport;
+  }
+
+  static create(data) {
+    const ReportClass = this.classFor(data.type);
+    return new ReportClass(data);
+  }
+}
+
+/* =========================================================
+   MODEL PENGGUNA (abstract + inheritance + polymorphism)
+========================================================= */
+class User {
+  constructor() {
+    if (new.target === User) {
+      throw new Error('User adalah abstract class.');
+    }
+  }
+
+  get isLoggedIn() { throw new Error('Getter isLoggedIn wajib dioverride.'); }
+  get isAdmin() { return false; }
+  owns() { return false; }
+  subscribeReports() {}
+}
+
+class GuestUser extends User {
+  get isLoggedIn() { return false; }
+}
+
+class MemberUser extends User {
+  constructor(account) {
+    super();
+    this.uid = account.uid;
+    this.name = account.displayName || account.email;
+    this.email = account.email;
+    this.picture = account.photoURL || '';
+    this.color = '#0B6E69';
+  }
+
+  get isLoggedIn() { return true; }
+  get newVerification() { return 'pending'; }
+
+  owns(report) {
+    return report.authorUid === this.uid;
+  }
+
+  savedMessage() {
+    return 'Laporan terkirim dan menunggu verifikasi admin sebelum tampil di board.';
+  }
+
+  subscribeReports(repository, store) {
+    store.watch('own', repository.byAuthor(this.uid));
+  }
+
+  avatarHtml() {
+    return this.picture
+      ? `<img src="${this.picture}" alt="${Html.escape(this.name)}" referrerpolicy="no-referrer" />`
+      : this.name.charAt(0).toUpperCase();
+  }
+}
+
+class AdminUser extends MemberUser {
+  get isAdmin() { return true; }
+  get newVerification() { return 'approved'; }
+
+  savedMessage(isEdit) {
+    return isEdit ? 'Laporan berhasil diperbarui!' : 'Laporan berhasil dipublikasikan!';
+  }
+
+  subscribeReports(repository, store) {
+    store.watch('admin', repository.all());
+  }
+}
+
+/* =========================================================
+   DATA: REPOSITORY & STORE
+========================================================= */
+class ReportRepository {
+  #db;
+
+  constructor(db) {
+    this.#db = db;
+  }
+
+  get #collection() { return this.#db.collection('reports'); }
+
+  approved() { return this.#collection.where('verification', '==', 'approved'); }
+  byAuthor(uid) { return this.#collection.where('authorUid', '==', uid); }
+  all() { return this.#collection; }
+  newId() { return this.#collection.doc().id; }
+  save(report) { return this.#collection.doc(report.id).set(report.toObject()); }
+  update(id, changes) { return this.#collection.doc(id).update(changes); }
+  delete(id) { return this.#collection.doc(id).delete(); }
+
+  async isAdmin(uid) {
+    const doc = await this.#db.collection('admins').doc(uid).get();
+    return doc.exists;
+  }
+}
+
+class ReportStore {
+  #sources = { public: [], own: [], admin: [] };
+  #unsubscribers = {};
+  #reports = [];
+  #onChange;
+
+  constructor(onChange) {
+    this.#onChange = onChange;
+  }
+
+  watch(source, query) {
+    this.#unsubscribers[source] = query.onSnapshot(snapshot => {
+      this.#sources[source] = snapshot.docs.map(doc => ReportFactory.create({ ...doc.data(), id: doc.id }));
+      this.merge();
+    }, error => {
+      console.error('Gagal memuat laporan dari Firestore:', error);
+      Toast.show('Laporan gagal dimuat. Periksa konfigurasi dan Firestore Rules.');
+    });
+  }
+
+  detachPrivate() {
+    ['own', 'admin'].forEach(source => {
+      if (this.#unsubscribers[source]) this.#unsubscribers[source]();
+      delete this.#unsubscribers[source];
+      this.#sources[source] = [];
+    });
+  }
+
+  merge() {
+    const map = new Map();
+    Object.values(this.#sources).flat().forEach(report => map.set(report.id, report));
+    this.#reports = [...map.values()].sort((a, b) => b.createdAt - a.createdAt);
+    this.#onChange();
+  }
+
+  find(id) { return this.#reports.find(report => report.id === id); }
+  approved() { return this.byVerification('approved'); }
+  byVerification(key) { return this.#reports.filter(report => report.verification === key); }
+  ownedBy(user) { return this.#reports.filter(report => user.owns(report)); }
+}
+
+/* =========================================================
+   KOMPONEN DASAR (abstract)
+========================================================= */
+class Component {
+  constructor(app) {
+    if (new.target === Component) {
+      throw new Error('Component adalah abstract class.');
+    }
+    this.app = app;
+    IRenderable.ensureImplementedBy(this);
+  }
+
+  refreshIcons() {
+    lucide.createIcons();
+  }
+}
+
+class ModalComponent extends Component {
+  constructor(app, elementId) {
+    super(app);
+    if (new.target === ModalComponent) {
+      throw new Error('ModalComponent adalah abstract class.');
+    }
+    this.element = Html.byId(elementId);
+    IModal.ensureImplementedBy(this);
+  }
+
+  open() {
+    this.element.classList.add('open');
+    this.refreshIcons();
+  }
+
+  close() {
+    this.element.classList.remove('open');
+  }
+
+  isOpen() {
+    return this.element.classList.contains('open');
+  }
+
+  closeOnBackdrop() {
+    this.element.addEventListener('click', event => {
+      if (event.target === this.element) this.close();
+    });
+  }
+}
+
+/* Mixin: kemampuan menampilkan daftar laporan */
+const WithList = Base => class extends Base {
+  renderItem() {
+    throw new Error(`${this.constructor.name} wajib mengoverride renderItem().`);
+  }
+
+  renderList(container, items, emptyHtml) {
+    if (items.length === 0) {
+      container.innerHTML = emptyHtml;
+    } else {
+      container.innerHTML = items.map(item => this.renderItem(item)).join('');
+    }
+    this.refreshIcons();
+  }
+
+  thumbnail(item) {
+    return item.image
+      ? `<img src="${item.image}" class="my-report-thumb" alt="${Html.escape(item.title)}" />`
+      : `<div class="my-report-thumb"><i data-lucide="package"></i></div>`;
+  }
+};
+
+/* =========================================================
+   STATISTIK & BOARD
+========================================================= */
+class StatsView extends Component {
+  render() {
+    const approved = this.app.store.approved();
+    Html.byId('statTotal').textContent = approved.length;
+    Html.byId('statActive').textContent = approved.filter(r => r.status === 'Active').length;
+    Html.byId('statReturned').textContent = approved.filter(r => r.status === 'Returned').length;
+  }
+}
+
+class BoardView extends WithList(Component) {
+  get filters() {
+    return {
+      keyword: Html.byId('searchInput').value.toLowerCase().trim(),
+      status: Html.byId('statusFilter').value,
+      category: Html.byId('categoryFilter').value
+    };
+  }
+
+  render() {
+    const grid = Html.byId('reportsGrid');
+    const approved = this.app.store.approved();
+    const filters = this.filters;
+
+    if (approved.length === 0) {
+      this.renderList(grid, [], `
+        <div class="empty-state">
+          <div class="empty-state-icon">
+            <i data-lucide="inbox"></i>
+          </div>
+          <h3>Belum ada laporan di board</h3>
+          <p>Jadilah yang pertama melaporkan barang hilang atau temuan di kampus.</p>
+          <button class="btn btn-primary btn-sm" onclick="openReportModal()">
+            <i data-lucide="plus"></i> Buat laporan pertama
+          </button>
+        </div>
+      `);
+      return;
+    }
+
+    this.renderList(grid, approved.filter(report => report.matches(filters)), `
+      <div class="empty-state">
+        <h3>Tidak ada laporan yang cocok</h3>
+        <p>Coba ubah kata kunci pencarian atau filter kategori di atas.</p>
       </div>
-      <div class="auth-divider"><span>atau</span></div>
-      ${googleButton}
-    `;
-  } else {
-    const backAction = isAdminLogin ? 'closeAuthModal()' : "renderMainAuthForm('user-chooser')";
-    box.innerHTML = `
-      <button type="button" class="text-link-btn auth-back-link" onclick="${backAction}">&larr; ${isAdminLogin ? 'Kembali ke beranda' : 'Kembali'}</button>
-      <h3 class="auth-box-title">${isAdminLogin ? 'Login Admin' : signingUp ? 'Buat akun pengguna' : 'Login pengguna'}</h3>
-      <p class="auth-box-sub">${isAdminLogin ? 'Masuk menggunakan akun yang telah terdaftar sebagai admin.' : signingUp ? 'Daftar untuk berbagi laporan dengan komunitas.' : 'Masuk untuk mengelola laporanmu di CampusTrace.'}</p>
-      ${setupNotice}
-      ${isAdminLogin ? '<div class="auth-notice">Halaman ini khusus admin. Akun akan diperiksa sebelum akses diberikan.</div>' : ''}
-      <form id="emailAuthForm">
-        ${signingUp ? `<div class="form-group"><label for="authName">Nama lengkap</label><input id="authName" type="text" autocomplete="name" required /></div>` : ''}
-        <div class="form-group"><label for="authEmail">Email</label><input id="authEmail" type="email" autocomplete="email" required /></div>
-        <div class="form-group"><label for="authPassword">Password</label><input id="authPassword" type="password" minlength="6" autocomplete="${signingUp ? 'new-password' : 'current-password'}" required /></div>
-        <button type="submit" class="btn btn-primary btn-block" ${firebaseReady ? '' : 'disabled'}>${isAdminLogin ? 'Login Admin' : signingUp ? 'Buat akun' : 'Login pengguna'}</button>
-      </form>
-      <div class="auth-divider"><span>atau</span></div>
-      ${googleButton}
-      ${isAdminLogin ? '' : `<p class="auth-switch">${signingUp ? 'Sudah punya akun?' : 'Belum punya akun?'}
-        <button type="button" class="auth-inline-link" onclick="renderMainAuthForm('${signingUp ? 'user-signin' : 'user-signup'}')">${signingUp ? 'Login' : 'Buat akun'}</button>
-      </p>`}
-    `;
-    document.getElementById('emailAuthForm').addEventListener('submit', async event => {
-      event.preventDefault();
-      if (!firebaseReady) return;
-      const email = document.getElementById('authEmail').value.trim();
-      const password = document.getElementById('authPassword').value;
-      try {
-        if (signingUp) {
-          const name = document.getElementById('authName').value.trim();
-          const credential = await firebaseAuth.createUserWithEmailAndPassword(email, password);
-          await credential.user.updateProfile({ displayName: name });
-        } else {
-          await firebaseAuth.signInWithEmailAndPassword(email, password);
-        }
-      } catch (error) {
-        showToast(authErrorMessage(error));
-      }
-    });
+    `);
   }
-  lucide.createIcons();
-}
 
-async function loginWithGoogle() {
-  if (!firebaseReady) return;
-  try {
-    await firebaseAuth.signInWithPopup(new firebase.auth.GoogleAuthProvider());
-  } catch (error) {
-    showToast(authErrorMessage(error));
+  renderItem(item) {
+    return `
+      <article class="report-card" onclick="openDetailModal('${item.id}')">
+        <div class="card-image-wrap">
+          <span class="type-badge ${item.type}">${item.type}</span>
+          ${item.image
+            ? `<img src="${item.image}" alt="${Html.escape(item.title)}" />`
+            : `<div class="card-placeholder-img">
+                 <i data-lucide="package" style="width:32px;height:32px;"></i>
+                 <span style="font-size:0.78rem;">Tanpa foto</span>
+               </div>`}
+        </div>
+
+        <div class="card-body">
+          <div class="card-meta-top">
+            <span class="card-category">${Html.escape(item.category)}</span>
+            <span class="card-status ${item.status}">
+              <span class="status-dot"></span> ${item.status}
+            </span>
+          </div>
+
+          <h3 class="card-title">${Html.escape(item.title)}</h3>
+          <p class="card-desc">${Html.escape(item.description)}</p>
+
+          <div class="card-footer">
+            <div class="card-info-group">
+              <span class="card-info-item">
+                <i data-lucide="map-pin"></i> ${Html.escape(item.location)}
+              </span>
+              <span class="card-info-item">
+                <i data-lucide="calendar"></i> ${Html.escape(item.date)}
+              </span>
+            </div>
+            <span class="card-arrow">
+              <i data-lucide="arrow-up-right"></i>
+            </span>
+          </div>
+        </div>
+      </article>
+    `;
   }
-}
 
-function authErrorMessage(error) {
-  const messages = {
-    'auth/email-already-in-use': 'Email ini sudah terdaftar. Silakan sign in.',
-    'auth/invalid-email': 'Format email tidak valid.',
-    'auth/weak-password': 'Password minimal 6 karakter.',
-    'auth/user-not-found': 'Akun tidak ditemukan. Silakan sign up.',
-    'auth/wrong-password': 'Password tidak sesuai.',
-    'auth/invalid-credential': 'Email atau password tidak sesuai.',
-    'auth/popup-closed-by-user': 'Login Google dibatalkan.',
-    'auth/unauthorized-domain': 'Domain situs belum diizinkan di Firebase Authentication.'
-  };
-  return messages[error.code] || `Login gagal: ${error.message}`;
+  reset() {
+    Html.byId('searchInput').value = '';
+    Html.byId('statusFilter').value = 'all';
+    Html.byId('categoryFilter').value = 'All';
+    this.render();
+  }
 }
 
 /* =========================================================
-   NAVBAR & AUTHENTICATION UI
+   NAVBAR
 ========================================================= */
-function renderNavbarAuth() {
-  const navAuthArea = document.getElementById('navAuthArea');
-  const modalAuthBanner = document.getElementById('modalAuthBanner');
+class NavbarView extends Component {
+  render() {
+    const area = Html.byId('navAuthArea');
+    const banner = Html.byId('modalAuthBanner');
+    const user = this.app.user;
 
-  if (!currentUser) {
-    navAuthArea.innerHTML = `
+    area.innerHTML = user.isLoggedIn ? this.#memberHtml(user) : this.#guestHtml();
+    if (banner) banner.classList.toggle('hidden', user.isLoggedIn);
+    this.refreshIcons();
+  }
+
+  #guestHtml() {
+    return `
       <button class="nav-signin-btn" onclick="openAuthModal('user')">Login pengguna</button>
       <button class="nav-admin-btn" onclick="openAuthModal('admin')">Login admin</button>
       <button class="btn btn-primary btn-sm" onclick="openReportModal()">
         <i data-lucide="plus"></i> Report item
       </button>
     `;
-    if (modalAuthBanner) modalAuthBanner.classList.remove('hidden');
-  } else {
-    const myCount = reports.filter(r => r.authorUid === currentUser.uid).length;
-    const pendingCount = reports.filter(r => getVerification(r) === 'pending').length;
-    const adminItem = isAdmin ? `
-          <button class="dropdown-item" onclick="openAdminModal()">
-            <span class="dropdown-item-left">
-              <i data-lucide="shield-check"></i> Panel Admin
-            </span>
-            <span class="badge-count">${pendingCount}</span>
-          </button>` : '';
-    const initial = currentUser.name.charAt(0).toUpperCase();
-    const avatarHtml = currentUser.picture
-      ? `<img src="${currentUser.picture}" alt="${escapeHtml(currentUser.name)}" referrerpolicy="no-referrer" />`
-      : initial;
+  }
 
-    navAuthArea.innerHTML = `
+  #memberHtml(user) {
+    const { store } = this.app;
+    const adminItem = user.isAdmin ? `
+      <button class="dropdown-item" onclick="openAdminModal()">
+        <span class="dropdown-item-left">
+          <i data-lucide="shield-check"></i> Panel Admin
+        </span>
+        <span class="badge-count">${store.byVerification('pending').length}</span>
+      </button>` : '';
+
+    return `
       <button class="btn btn-primary btn-sm" onclick="openReportModal()">
         <i data-lucide="plus"></i> Report item
       </button>
 
       <div class="profile-menu-wrapper">
         <button class="profile-trigger" onclick="toggleProfileDropdown(event)">
-          <div class="user-avatar" style="background:${currentUser.color || '#0B6E69'}">${avatarHtml}</div>
-          <span class="user-name-short">${escapeHtml(currentUser.name)}</span>
+          <div class="user-avatar" style="background:${user.color}">${user.avatarHtml()}</div>
+          <span class="user-name-short">${Html.escape(user.name)}</span>
           <i data-lucide="chevron-down" style="width:15px;height:15px;color:#5C6B6A;"></i>
         </button>
 
         <div class="profile-dropdown hidden" id="profileDropdown">
           <div class="dropdown-user-info">
-            <strong>${escapeHtml(currentUser.name)} ${isAdmin ? '<span class="admin-chip">ADMIN</span>' : ''}</strong>
-            <span>${escapeHtml(currentUser.email)}</span>
+            <strong>${Html.escape(user.name)} ${user.isAdmin ? '<span class="admin-chip">ADMIN</span>' : ''}</strong>
+            <span>${Html.escape(user.email)}</span>
           </div>
 
           <button class="dropdown-item" onclick="openMyReportsModal()">
             <span class="dropdown-item-left">
               <i data-lucide="folder-kanban"></i> Manage Laporan Saya
             </span>
-            <span class="badge-count">${myCount}</span>
+            <span class="badge-count">${store.ownedBy(user).length}</span>
           </button>
 
           <button class="dropdown-item" onclick="closeDropdown(); openReportModal();">
@@ -335,510 +623,297 @@ function renderNavbarAuth() {
         </div>
       </div>
     `;
-    if (modalAuthBanner) modalAuthBanner.classList.add('hidden');
   }
 
-  lucide.createIcons();
-}
-
-function toggleProfileDropdown(e) {
-  e.stopPropagation();
-  const dd = document.getElementById('profileDropdown');
-  if (dd) dd.classList.toggle('hidden');
-}
-
-function closeDropdown() {
-  const dd = document.getElementById('profileDropdown');
-  if (dd) dd.classList.add('hidden');
-}
-
-document.addEventListener('click', () => {
-  closeDropdown();
-});
-
-function openAuthModal(mode = 'user') {
-  if (mode === 'admin' && currentUser && isAdmin) {
-    openAdminModal();
-    return;
+  toggleDropdown() {
+    const dropdown = Html.byId('profileDropdown');
+    if (dropdown) dropdown.classList.toggle('hidden');
   }
-  authMode = mode;
-  renderMainAuthForm(mode === 'admin' ? 'admin-signin' : 'user-chooser');
-  document.getElementById('authModal').classList.add('open');
-  lucide.createIcons();
-}
 
-function closeAuthModal() {
-  document.getElementById('authModal').classList.remove('open');
-}
-
-async function logoutUser() {
-  try {
-    await firebaseAuth.signOut();
-    closeMyReportsModal();
-    showToast('Anda telah keluar dari akun.');
-  } catch (error) {
-    showToast(authErrorMessage(error));
+  closeDropdown() {
+    const dropdown = Html.byId('profileDropdown');
+    if (dropdown) dropdown.classList.add('hidden');
   }
 }
 
 /* =========================================================
-   RENDER COMMUNITY BOARD & FILTERING (TANPA FILTER LOKASI)
+   MODAL LOGIN / DAFTAR
 ========================================================= */
-function renderReports() {
-  const grid = document.getElementById('reportsGrid');
-  const keyword = document.getElementById('searchInput').value.toLowerCase().trim();
-  const statusFilter = document.getElementById('statusFilter').value;
-  const categoryFilter = document.getElementById('categoryFilter').value;
-  const boardReports = reports.filter(r => getVerification(r) === 'approved');
+class AuthModal extends ModalComponent {
+  requestedMode = 'user';
 
-  if (boardReports.length === 0) {
-    grid.innerHTML = `
-      <div class="empty-state">
-        <div class="empty-state-icon">
-          <i data-lucide="inbox"></i>
-        </div>
-        <h3>Belum ada laporan di board</h3>
-        <p>Jadilah yang pertama melaporkan barang hilang atau temuan di kampus.</p>
-        <button class="btn btn-primary btn-sm" onclick="openReportModal()">
-          <i data-lucide="plus"></i> Buat laporan pertama
-        </button>
-      </div>
-    `;
-    lucide.createIcons();
-    return;
+  constructor(app) {
+    super(app, 'authModal');
   }
 
-  const filtered = boardReports.filter(item => {
-    const matchKeyword =
-      item.title.toLowerCase().includes(keyword) ||
-      item.description.toLowerCase().includes(keyword) ||
-      item.location.toLowerCase().includes(keyword);
-
-    const matchStatus = statusFilter === 'all' || item.type === statusFilter;
-    const matchCategory = categoryFilter === 'All' || item.category === categoryFilter;
-
-    return matchKeyword && matchStatus && matchCategory;
-  });
-
-  if (filtered.length === 0) {
-    grid.innerHTML = `
-      <div class="empty-state">
-        <h3>Tidak ada laporan yang cocok</h3>
-        <p>Coba ubah kata kunci pencarian atau filter kategori di atas.</p>
-      </div>
+  render(mode = 'user-chooser') {
+    const box = Html.byId('authBox');
+    const isAdminLogin = mode === 'admin-signin';
+    const signingUp = mode === 'user-signup';
+    const ready = this.app.auth.ready;
+    const setupNotice = ready ? '' : `
+      <div class="auth-notice">
+        Login belum aktif. Isi konfigurasi Firebase di <strong>firebase-config.js</strong>,
+        aktifkan Authentication (Google dan Email/Password), lalu siapkan Firestore.
+      </div>`;
+    const googleButton = `
+      <button type="button" class="google-btn" onclick="loginWithGoogle()" ${ready ? '' : 'disabled'}>
+        <svg width="18" height="18" viewBox="0 0 24 24">
+          <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"/>
+          <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"/>
+          <path fill="#FBBC05" d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"/>
+          <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"/>
+        </svg>
+        <span>Lanjutkan dengan Google</span>
+      </button>
     `;
-    return;
-  }
 
-  grid.innerHTML = filtered.map(item => `
-    <article class="report-card" onclick="openDetailModal('${item.id}')">
-      <div class="card-image-wrap">
-        <span class="type-badge ${item.type}">${item.type}</span>
-        ${
-          item.image
-            ? `<img src="${item.image}" alt="${escapeHtml(item.title)}" />`
-            : `<div class="card-placeholder-img">
-                 <i data-lucide="package" style="width:32px;height:32px;"></i>
-                 <span style="font-size:0.78rem;">Tanpa foto</span>
-               </div>`
-        }
-      </div>
-
-      <div class="card-body">
-        <div class="card-meta-top">
-          <span class="card-category">${escapeHtml(item.category)}</span>
-          <span class="card-status ${item.status}">
-            <span class="status-dot"></span> ${item.status}
-          </span>
+    if (mode === 'user-chooser') {
+      box.innerHTML = `
+        <h3 class="auth-box-title">Login pengguna</h3>
+        <p class="auth-box-sub">Masuk atau buat akun untuk mengelola laporanmu.</p>
+        ${setupNotice}
+        <div class="auth-choice-group">
+          <button type="button" class="btn btn-primary btn-block" onclick="renderMainAuthForm('user-signin')">Login pengguna</button>
+          <button type="button" class="btn btn-outline btn-block" onclick="renderMainAuthForm('user-signup')">Buat akun pengguna</button>
         </div>
-
-        <h3 class="card-title">${escapeHtml(item.title)}</h3>
-        <p class="card-desc">${escapeHtml(item.description)}</p>
-
-        <div class="card-footer">
-          <div class="card-info-group">
-            <span class="card-info-item">
-              <i data-lucide="map-pin"></i> ${escapeHtml(item.location)}
-            </span>
-            <span class="card-info-item">
-              <i data-lucide="calendar"></i> ${escapeHtml(item.date)}
-            </span>
-          </div>
-          <span class="card-arrow">
-            <i data-lucide="arrow-up-right"></i>
-          </span>
-        </div>
-      </div>
-    </article>
-  `).join('');
-
-  lucide.createIcons();
-}
-
-function resetFilters() {
-  document.getElementById('searchInput').value = '';
-  document.getElementById('statusFilter').value = 'all';
-  document.getElementById('categoryFilter').value = 'All';
-  renderReports();
-}
-
-function updateStats() {
-  const approved = reports.filter(r => getVerification(r) === 'approved');
-  document.getElementById('statTotal').textContent = approved.length;
-  document.getElementById('statActive').textContent = approved.filter(r => r.status === 'Active').length;
-  document.getElementById('statReturned').textContent = approved.filter(r => r.status === 'Returned').length;
-}
-
-/* =========================================================
-   BUAT & EDIT LAPORAN MODAL
-========================================================= */
-function openReportModal(editId = null) {
-  const modal = document.getElementById('reportModal');
-  const form = document.getElementById('reportForm');
-  form.reset();
-  clearImageUpload();
-
-  if (editId) {
-    const target = reports.find(r => r.id === editId);
-    if (!target) return;
-
-    document.getElementById('editReportId').value = target.id;
-    document.getElementById('reportModalTitle').textContent = 'Perbarui laporan';
-    document.querySelector('#submitReportBtn span').textContent = 'Simpan perubahan';
-
-    setReportType(target.type);
-    document.getElementById('itemName').value = target.title;
-    document.getElementById('itemCategory').value = target.category;
-    document.getElementById('itemLocation').value = target.location;
-    document.getElementById('itemDate').value = target.date;
-    document.getElementById('itemDesc').value = target.description;
-
-    if (target.image) {
-      uploadedImageBase64 = target.image;
-      document.getElementById('imagePreview').src = target.image;
-      document.getElementById('imagePreviewContainer').classList.remove('hidden');
-      document.getElementById('fileNameLabel').textContent = 'Ganti foto barang';
+        <div class="auth-divider"><span>atau</span></div>
+        ${googleButton}
+      `;
+    } else {
+      const backAction = isAdminLogin ? 'closeAuthModal()' : "renderMainAuthForm('user-chooser')";
+      box.innerHTML = `
+        <button type="button" class="text-link-btn auth-back-link" onclick="${backAction}">&larr; ${isAdminLogin ? 'Kembali ke beranda' : 'Kembali'}</button>
+        <h3 class="auth-box-title">${isAdminLogin ? 'Login Admin' : signingUp ? 'Buat akun pengguna' : 'Login pengguna'}</h3>
+        <p class="auth-box-sub">${isAdminLogin ? 'Masuk menggunakan akun yang telah terdaftar sebagai admin.' : signingUp ? 'Daftar untuk berbagi laporan dengan komunitas.' : 'Masuk untuk mengelola laporanmu di CampusTrace.'}</p>
+        ${setupNotice}
+        ${isAdminLogin ? '<div class="auth-notice">Halaman ini khusus admin. Akun akan diperiksa sebelum akses diberikan.</div>' : ''}
+        <form id="emailAuthForm">
+          ${signingUp ? `<div class="form-group"><label for="authName">Nama lengkap</label><input id="authName" type="text" autocomplete="name" required /></div>` : ''}
+          <div class="form-group"><label for="authEmail">Email</label><input id="authEmail" type="email" autocomplete="email" required /></div>
+          <div class="form-group"><label for="authPassword">Password</label><input id="authPassword" type="password" minlength="6" autocomplete="${signingUp ? 'new-password' : 'current-password'}" required /></div>
+          <button type="submit" class="btn btn-primary btn-block" ${ready ? '' : 'disabled'}>${isAdminLogin ? 'Login Admin' : signingUp ? 'Buat akun' : 'Login pengguna'}</button>
+        </form>
+        <div class="auth-divider"><span>atau</span></div>
+        ${googleButton}
+        ${isAdminLogin ? '' : `<p class="auth-switch">${signingUp ? 'Sudah punya akun?' : 'Belum punya akun?'}
+          <button type="button" class="auth-inline-link" onclick="renderMainAuthForm('${signingUp ? 'user-signin' : 'user-signup'}')">${signingUp ? 'Login' : 'Buat akun'}</button>
+        </p>`}
+      `;
+      Html.byId('emailAuthForm').addEventListener('submit', event => this.#submit(event, signingUp));
     }
-  } else {
-    document.getElementById('editReportId').value = '';
-    document.getElementById('reportModalTitle').textContent = 'Buat laporan baru';
-    document.querySelector('#submitReportBtn span').textContent = 'Publikasikan laporan';
-    setReportType('LOST');
-    document.getElementById('itemDate').valueAsDate = new Date();
+    this.refreshIcons();
   }
 
-  renderNavbarAuth();
-  modal.classList.add('open');
-  lucide.createIcons();
-}
+  async #submit(event, signingUp) {
+    event.preventDefault();
+    const { auth } = this.app;
+    if (!auth.ready) return;
 
-function closeReportModal() {
-  document.getElementById('reportModal').classList.remove('open');
-}
+    const email = Html.byId('authEmail').value.trim();
+    const password = Html.byId('authPassword').value;
+    try {
+      if (signingUp) {
+        await auth.signUp(Html.byId('authName').value.trim(), email, password);
+      } else {
+        await auth.signIn(email, password);
+      }
+    } catch (error) {
+      Toast.show(auth.errorMessage(error));
+    }
+  }
 
-function setReportType(type) {
-  currentReportType = type;
-  const btnLost = document.getElementById('btnTypeLost');
-  const btnFound = document.getElementById('btnTypeFound');
-
-  btnLost.className = 'type-btn';
-  btnFound.className = 'type-btn';
-
-  if (type === 'LOST') {
-    btnLost.classList.add('active-lost');
-  } else {
-    btnFound.classList.add('active-found');
+  open(mode = 'user') {
+    this.requestedMode = mode;
+    this.render(mode === 'admin' ? 'admin-signin' : 'user-chooser');
+    super.open();
   }
 }
 
-document.getElementById('itemImage').addEventListener('change', async function (e) {
-  const file = e.target.files[0];
-  if (!file) return;
+/* =========================================================
+   MODAL BUAT / EDIT LAPORAN
+========================================================= */
+class ReportFormModal extends ModalComponent {
+  #type = 'LOST';
+  #image = '';
+  #compressor = new ImageCompressor();
 
-  try {
-    uploadedImageBase64 = await compressImage(file);
-    document.getElementById('imagePreview').src = uploadedImageBase64;
-    document.getElementById('imagePreviewContainer').classList.remove('hidden');
-    document.getElementById('fileNameLabel').textContent = file.name;
-  } catch (error) {
-    document.getElementById('itemImage').value = '';
-    showToast(error.message);
+  constructor(app) {
+    super(app, 'reportModal');
+    Html.byId('itemImage').addEventListener('change', event => this.#pickImage(event));
+    Html.byId('reportForm').addEventListener('submit', event => this.#submit(event));
   }
-});
 
-function compressImage(file) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error('Foto gagal dibaca.'));
-    reader.onload = () => {
-      const image = new Image();
-      image.onerror = () => reject(new Error('Foto tidak valid.'));
-      image.onload = () => {
-        const scale = Math.min(1, 1200 / Math.max(image.width, image.height));
-        const canvas = document.createElement('canvas');
-        canvas.width = Math.round(image.width * scale);
-        canvas.height = Math.round(image.height * scale);
-        canvas.getContext('2d').drawImage(image, 0, 0, canvas.width, canvas.height);
-        let compressed = '';
-        for (const quality of [0.75, 0.6, 0.45, 0.3]) {
-          compressed = canvas.toDataURL('image/jpeg', quality);
-          if (compressed.length <= 550000) break;
-        }
-        if (compressed.length > 550000) {
-          reject(new Error('Ukuran foto terlalu besar setelah dikompres. Pilih foto yang lebih kecil.'));
+  render(report) {
+    Html.byId('editReportId').value = report ? report.id : '';
+    Html.byId('reportModalTitle').textContent = report ? 'Perbarui laporan' : 'Buat laporan baru';
+    document.querySelector('#submitReportBtn span').textContent = report ? 'Simpan perubahan' : 'Publikasikan laporan';
+
+    if (!report) {
+      this.setType('LOST');
+      Html.byId('itemDate').valueAsDate = new Date();
+      return;
+    }
+
+    this.setType(report.type);
+    Html.byId('itemName').value = report.title;
+    Html.byId('itemCategory').value = report.category;
+    Html.byId('itemLocation').value = report.location;
+    Html.byId('itemDate').value = report.date;
+    Html.byId('itemDesc').value = report.description;
+    if (report.image) this.#showImage(report.image, 'Ganti foto barang');
+  }
+
+  open(editId = null) {
+    Html.byId('reportForm').reset();
+    this.clearImage();
+
+    const report = editId ? this.app.store.find(editId) : null;
+    if (editId && !report) return;
+
+    this.render(report);
+    this.app.navbar.render();
+    super.open();
+  }
+
+  setType(type) {
+    this.#type = type;
+    const lost = Html.byId('btnTypeLost');
+    const found = Html.byId('btnTypeFound');
+    lost.className = 'type-btn';
+    found.className = 'type-btn';
+
+    const button = type === 'LOST' ? lost : found;
+    button.classList.add(ReportFactory.classFor(type).formClass);
+  }
+
+  clearImage() {
+    this.#image = '';
+    Html.byId('itemImage').value = '';
+    Html.byId('imagePreview').src = '';
+    Html.byId('imagePreviewContainer').classList.add('hidden');
+    Html.byId('fileNameLabel').textContent = 'Tambah foto barang (opsional)';
+  }
+
+  #showImage(source, label) {
+    this.#image = source;
+    Html.byId('imagePreview').src = source;
+    Html.byId('imagePreviewContainer').classList.remove('hidden');
+    Html.byId('fileNameLabel').textContent = label;
+  }
+
+  async #pickImage(event) {
+    const file = event.target.files[0];
+    if (!file) return;
+    try {
+      this.#showImage(await this.#compressor.compress(file), file.name);
+    } catch (error) {
+      Html.byId('itemImage').value = '';
+      Toast.show(error.message);
+    }
+  }
+
+  async #submit(event) {
+    event.preventDefault();
+    const { app } = this;
+    const user = app.user;
+
+    if (!user.isLoggedIn || !app.auth.ready) {
+      this.close();
+      app.openAuth();
+      Toast.show('Login dulu untuk memublikasikan laporan.');
+      return;
+    }
+
+    const editId = Html.byId('editReportId').value;
+    const fields = {
+      type: this.#type,
+      title: Html.byId('itemName').value.trim(),
+      category: Html.byId('itemCategory').value,
+      location: Html.byId('itemLocation').value.trim(),
+      date: Html.byId('itemDate').value,
+      description: Html.byId('itemDesc').value.trim(),
+      image: this.#image,
+      verification: user.newVerification,
+      rejectReason: ''
+    };
+
+    try {
+      let data;
+      if (editId) {
+        const existing = app.store.find(editId);
+        if (!existing || !user.owns(existing)) {
+          Toast.show('Kamu tidak punya izin untuk mengubah laporan ini.');
           return;
         }
-        resolve(compressed);
-      };
-      image.src = reader.result;
-    };
-    reader.readAsDataURL(file);
-  });
-}
-
-function clearImageUpload() {
-  uploadedImageBase64 = '';
-  document.getElementById('itemImage').value = '';
-  document.getElementById('imagePreview').src = '';
-  document.getElementById('imagePreviewContainer').classList.add('hidden');
-  document.getElementById('fileNameLabel').textContent = 'Tambah foto barang (opsional)';
-}
-
-document.getElementById('reportForm').addEventListener('submit', async (e) => {
-  e.preventDefault();
-
-  if (!currentUser || !firebaseReady) {
-    closeReportModal();
-    openAuthModal();
-    showToast('Login dulu untuk memublikasikan laporan.');
-    return;
-  }
-
-  const editId = document.getElementById('editReportId').value;
-  const title = document.getElementById('itemName').value.trim();
-  const category = document.getElementById('itemCategory').value;
-  const location = document.getElementById('itemLocation').value.trim();
-  const date = document.getElementById('itemDate').value;
-  const description = document.getElementById('itemDesc').value.trim();
-
-  try {
-    let report;
-    if (editId) {
-      const existing = reports.find(item => item.id === editId);
-      if (!existing || existing.authorUid !== currentUser.uid) {
-        showToast('Kamu tidak punya izin untuk mengubah laporan ini.');
-        return;
+        data = { ...existing.toObject(), ...fields };
+      } else {
+        data = {
+          ...fields,
+          id: app.repository.newId(),
+          status: 'Active',
+          authorUid: user.uid,
+          authorEmail: user.email,
+          authorName: user.name,
+          createdAt: Date.now()
+        };
       }
-      report = {
-        ...existing,
-        type: currentReportType,
-        title,
-        category,
-        location,
-        date,
-        description,
-        image: uploadedImageBase64,
-        verification: isAdmin ? 'approved' : 'pending',
-        rejectReason: ''
-      };
-    } else {
-      const reportRef = firestore.collection('reports').doc();
-      report = {
-        id: reportRef.id,
-        type: currentReportType,
-        category,
-        status: 'Active',
-        title,
-        description,
-        location,
-        date,
-        image: uploadedImageBase64,
-        verification: isAdmin ? 'approved' : 'pending',
-        rejectReason: '',
-        authorUid: currentUser.uid,
-        authorEmail: currentUser.email,
-        authorName: currentUser.name,
-        createdAt: Date.now()
-      };
-    }
 
-    await firestore.collection('reports').doc(report.id).set(report);
-    closeReportModal();
-    if (isAdmin) {
-      showToast(editId ? 'Laporan berhasil diperbarui!' : 'Laporan berhasil dipublikasikan!');
-    } else {
-      showToast('Laporan terkirim dan menunggu verifikasi admin sebelum tampil di board.');
+      await app.repository.save(ReportFactory.create(data));
+      this.close();
+      Toast.show(user.savedMessage(Boolean(editId)));
+    } catch (error) {
+      console.error('Gagal menyimpan laporan:', error);
+      Toast.show('Laporan gagal disimpan. Periksa koneksi dan Firestore Rules.');
     }
-  } catch (error) {
-    console.error('Gagal menyimpan laporan:', error);
-    showToast('Laporan gagal disimpan. Periksa koneksi dan Firestore Rules.');
   }
-});
+}
 
 /* =========================================================
-   MANAGE LAPORAN SAYA (PROFIL DASHBOARD)
+   MODAL DETAIL
 ========================================================= */
-function openMyReportsModal() {
-  closeDropdown();
-  if (!currentUser) {
-    openAuthModal();
-    return;
+class DetailModal extends ModalComponent {
+  constructor(app) {
+    super(app, 'detailModal');
   }
 
-  const initial = currentUser.name.charAt(0).toUpperCase();
-  const avatarHtml = currentUser.picture
-    ? `<img src="${currentUser.picture}" alt="${escapeHtml(currentUser.name)}" referrerpolicy="no-referrer" />`
-    : initial;
+  render(item) {
+    const user = this.app.user;
 
-  document.getElementById('profileHeaderBox').innerHTML = `
-    <div class="profile-avatar-lg" style="background:${currentUser.color || '#0B6E69'}">${avatarHtml}</div>
-    <div>
-      <strong style="font-size:1.08rem;display:block;">${escapeHtml(currentUser.name)}</strong>
-      <span style="font-size:0.86rem;color:#5C6B6A;">${escapeHtml(currentUser.email)}</span>
-    </div>
-  `;
-
-  renderMyReportsList();
-  document.getElementById('myReportsModal').classList.add('open');
-  lucide.createIcons();
-}
-
-function closeMyReportsModal() {
-  document.getElementById('myReportsModal').classList.remove('open');
-}
-
-function renderMyReportsList() {
-  const container = document.getElementById('myReportsList');
-  const myItems = reports.filter(r => r.authorUid === currentUser.uid);
-
-  if (myItems.length === 0) {
-    container.innerHTML = `
-      <div class="empty-state">
-        <p style="margin-bottom:12px;">Kamu belum memiliki laporan yang dibuat dengan akun ini.</p>
-        <button class="btn btn-primary btn-sm" onclick="closeMyReportsModal(); openReportModal();">
-          <i data-lucide="plus"></i> Buat laporan pertamamu
-        </button>
+    Html.byId('detailModalBody').innerHTML = `
+      <div style="display:flex;align-items:center;gap:10px;margin-bottom:8px;">
+        <span class="type-badge ${item.type}" style="position:static;">${item.type}</span>
+        <span class="card-category">${Html.escape(item.category)}</span>
+        <span class="card-status ${item.status}"><span class="status-dot"></span> ${item.status}</span>
+        ${item.verificationBadge()}
       </div>
-    `;
-    lucide.createIcons();
-    return;
-  }
 
-  container.innerHTML = myItems.map(item => `
-    <div class="my-report-item">
-      <div class="my-report-left">
-        ${
-          item.image
-            ? `<img src="${item.image}" class="my-report-thumb" alt="${escapeHtml(item.title)}" />`
-            : `<div class="my-report-thumb"><i data-lucide="package"></i></div>`
-        }
-        <div class="my-report-info">
-          <div style="display:flex;align-items:center;gap:8px;">
-            <span class="type-badge ${item.type}" style="position:static;padding:2px 8px;">${item.type}</span>
-            <span class="card-status ${item.status}"><span class="status-dot"></span> ${item.status}</span>
-          </div>
-          <h4>${escapeHtml(item.title)}</h4>
-          ${verificationBadge(item)}
-          ${rejectNote(item)}
-          <div class="my-report-meta">
-            ${escapeHtml(item.location)} &bull; ${escapeHtml(item.date)} &bull; ${escapeHtml(item.category)}
-          </div>
+      <h2 class="modal-title">${Html.escape(item.title)}</h2>
+
+      ${item.image ? `<img src="${item.image}" class="detail-img" alt="${Html.escape(item.title)}" />` : ''}
+
+      <p style="color:#142221;font-size:0.96rem;line-height:1.65;">${Html.escape(item.description)}</p>
+
+      <div class="detail-meta-list">
+        <div>
+          <span>Lokasi terakhir / ditemukan</span>
+          <strong>${Html.escape(item.location)}</strong>
+        </div>
+        <div>
+          <span>Tanggal kejadian</span>
+          <strong>${Html.escape(item.date)}</strong>
+        </div>
+        <div>
+          <span>Dilaporkan oleh</span>
+          <strong>${Html.escape(item.authorName)}</strong>
+        </div>
+        <div>
+          <span>Kontak pelapor</span>
+          <strong>${Html.escape(item.authorEmail)}</strong>
         </div>
       </div>
 
-      <div class="my-report-actions">
-        <button class="btn btn-outline btn-sm" onclick="toggleReportStatus('${item.id}')" title="Ubah status aktif/selesai">
-          <i data-lucide="check-circle-2"></i>
-          ${item.status === 'Active' ? 'Tandai Selesai' : 'Aktifkan Lagi'}
-        </button>
-        <button class="btn btn-outline btn-sm" onclick="openReportModal('${item.id}')" title="Perbarui laporan">
-          <i data-lucide="pencil"></i> Edit
-        </button>
-        <button class="btn btn-danger-outline btn-sm" onclick="deleteMyReport('${item.id}')" title="Hapus laporan">
-          <i data-lucide="trash-2"></i> Hapus
-        </button>
-      </div>
-    </div>
-  `).join('');
-
-  lucide.createIcons();
-}
-
-async function toggleReportStatus(id) {
-  const idx = reports.findIndex(r => r.id === id);
-  if (idx === -1) return;
-
-  const status = reports[idx].status === 'Active' ? 'Returned' : 'Active';
-  try {
-    await firestore.collection('reports').doc(id).update({ status });
-    showToast(`Status diubah menjadi ${status}`);
-  } catch (error) {
-    console.error('Gagal mengubah status laporan:', error);
-    showToast('Status gagal diubah. Periksa koneksi dan Firestore Rules.');
-  }
-}
-
-async function deleteMyReport(id) {
-  const confirmed = confirm('Yakin ingin menghapus laporan ini secara permanen?');
-  if (!confirmed) return;
-
-  try {
-    await firestore.collection('reports').doc(id).delete();
-    showToast('Laporan berhasil dihapus.');
-  } catch (error) {
-    console.error('Gagal menghapus laporan:', error);
-    showToast('Laporan gagal dihapus. Periksa koneksi dan Firestore Rules.');
-  }
-}
-
-/* =========================================================
-   DETAIL MODAL
-========================================================= */
-function openDetailModal(id) {
-  const item = reports.find(r => r.id === id);
-  if (!item) return;
-
-  const isOwner = currentUser && currentUser.uid === item.authorUid;
-
-  document.getElementById('detailModalBody').innerHTML = `
-    <div style="display:flex;align-items:center;gap:10px;margin-bottom:8px;">
-      <span class="type-badge ${item.type}" style="position:static;">${item.type}</span>
-      <span class="card-category">${escapeHtml(item.category)}</span>
-      <span class="card-status ${item.status}"><span class="status-dot"></span> ${item.status}</span>
-      ${verificationBadge(item)}
-    </div>
-
-    <h2 class="modal-title">${escapeHtml(item.title)}</h2>
-
-    ${
-      item.image
-        ? `<img src="${item.image}" class="detail-img" alt="${escapeHtml(item.title)}" />`
-        : ''
-    }
-
-    <p style="color:#142221;font-size:0.96rem;line-height:1.65;">${escapeHtml(item.description)}</p>
-
-    <div class="detail-meta-list">
-      <div>
-        <span>Lokasi terakhir / ditemukan</span>
-        <strong>${escapeHtml(item.location)}</strong>
-      </div>
-      <div>
-        <span>Tanggal kejadian</span>
-        <strong>${escapeHtml(item.date)}</strong>
-      </div>
-      <div>
-        <span>Dilaporkan oleh</span>
-        <strong>${escapeHtml(item.authorName)}</strong>
-      </div>
-      <div>
-        <span>Kontak pelapor</span>
-        <strong>${escapeHtml(item.authorEmail)}</strong>
-      </div>
-    </div>
-
-    ${
-      isOwner
+      ${user.owns(item)
         ? `<div style="margin-top:20px;display:flex;gap:10px;justify-content:flex-end;">
              <button class="btn btn-outline btn-sm" onclick="closeDetailModal(); openReportModal('${item.id}');">
                <i data-lucide="pencil"></i> Edit Laporan Ini
@@ -847,167 +922,408 @@ function openDetailModal(id) {
                <i data-lucide="trash-2"></i> Hapus
              </button>
            </div>`
-        : ''
-    }
+        : ''}
 
-    ${isAdmin ? `<div style="margin-top:20px;">${rejectNote(item)}${adminActionsHtml(item, true)}</div>` : ''}
-  `;
-
-  document.getElementById('detailModal').classList.add('open');
-  lucide.createIcons();
-}
-
-function closeDetailModal() {
-  document.getElementById('detailModal').classList.remove('open');
-}
-
-function closeAllViews() {
-  closeReportModal();
-  closeDetailModal();
-  closeMyReportsModal();
-  closeAuthModal();
-  closeAdminModal();
-}
-
-/* =========================================================
-   EVENT LISTENERS & HELPERS
-========================================================= */
-function setupEventListeners() {
-  document.getElementById('searchInput').addEventListener('input', renderReports);
-  document.getElementById('statusFilter').addEventListener('change', renderReports);
-  document.getElementById('categoryFilter').addEventListener('change', renderReports);
-
-  ['reportModal', 'detailModal', 'myReportsModal', 'adminModal'].forEach(modalId => {
-    const el = document.getElementById(modalId);
-    el.addEventListener('click', (e) => {
-      if (e.target === el) {
-        el.classList.remove('open');
-      }
-    });
-  });
-}
-
-function showToast(message) {
-  const container = document.getElementById('toastContainer');
-  const toast = document.createElement('div');
-  toast.className = 'toast';
-  toast.textContent = message;
-  container.appendChild(toast);
-
-  setTimeout(() => {
-    toast.remove();
-  }, 3500);
-}
-
-function escapeHtml(text) {
-  if (!text) return '';
-  const div = document.createElement('div');
-  div.textContent = text;
-  return div.innerHTML;
-}
-
-/* =========================================================
-   PANEL ADMIN: VERIFIKASI LAPORAN
-========================================================= */
-function openAdminModal() {
-  closeDropdown();
-  if (!isAdmin) return;
-  renderAdminPanel();
-  document.getElementById('adminModal').classList.add('open');
-  lucide.createIcons();
-}
-
-function closeAdminModal() {
-  document.getElementById('adminModal').classList.remove('open');
-}
-
-function setAdminFilter(filter) {
-  adminFilter = filter;
-  renderAdminPanel();
-}
-
-function adminActionsHtml(item, inDetail = false) {
-  const v = getVerification(item);
-  const approveBtn = v !== 'approved'
-    ? `<button class="btn btn-outline btn-sm btn-approve" onclick="verifyReport('${item.id}', 'approved')"><i data-lucide="check"></i> Setujui</button>`
-    : '';
-  const rejectBtn = v !== 'rejected'
-    ? `<button class="btn btn-outline btn-sm" onclick="rejectReport('${item.id}')"><i data-lucide="x-circle"></i> Tolak</button>`
-    : '';
-  const closeFirst = inDetail ? 'closeDetailModal(); ' : '';
-  return `
-    <div class="my-report-actions admin-actions">
-      ${approveBtn}${rejectBtn}
-      <button class="btn btn-danger-outline btn-sm" onclick="${closeFirst}deleteMyReport('${item.id}')"><i data-lucide="trash-2"></i> Hapus</button>
-    </div>`;
-}
-
-function renderAdminPanel() {
-  const tabs = [
-    { key: 'pending', label: 'Menunggu' },
-    { key: 'approved', label: 'Disetujui' },
-    { key: 'rejected', label: 'Ditolak' }
-  ];
-  document.getElementById('adminTabs').innerHTML = tabs.map(t => {
-    const count = reports.filter(r => getVerification(r) === t.key).length;
-    return `<button type="button" class="admin-tab ${adminFilter === t.key ? 'active' : ''}" onclick="setAdminFilter('${t.key}')">${t.label} (${count})</button>`;
-  }).join('');
-
-  const list = reports.filter(r => getVerification(r) === adminFilter);
-  const container = document.getElementById('adminList');
-
-  if (list.length === 0) {
-    container.innerHTML = `<div class="empty-state"><p>Tidak ada laporan di kategori ini.</p></div>`;
-    return;
+      ${user.isAdmin ? `<div style="margin-top:20px;">${item.rejectNote()}${this.app.adminModal.actionsHtml(item, true)}</div>` : ''}
+    `;
   }
 
-  container.innerHTML = list.map(item => `
-    <div class="my-report-item admin-report-item">
-      <div class="my-report-left" style="cursor:pointer;" onclick="openDetailModal('${item.id}')" title="Lihat detail">
-        ${
-          item.image
-            ? `<img src="${item.image}" class="my-report-thumb" alt="${escapeHtml(item.title)}" />`
-            : `<div class="my-report-thumb"><i data-lucide="package"></i></div>`
-        }
-        <div class="my-report-info">
-          <div style="display:flex;align-items:center;gap:8px;">
-            <span class="type-badge ${item.type}" style="position:static;padding:2px 8px;">${item.type}</span>
-            ${verificationBadge(item)}
+  open(id) {
+    const item = this.app.store.find(id);
+    if (!item) return;
+    this.render(item);
+    super.open();
+  }
+}
+
+/* =========================================================
+   MODAL LAPORAN SAYA
+========================================================= */
+class MyReportsModal extends WithList(ModalComponent) {
+  constructor(app) {
+    super(app, 'myReportsModal');
+  }
+
+  render() {
+    this.renderList(Html.byId('myReportsList'), this.app.store.ownedBy(this.app.user), `
+      <div class="empty-state">
+        <p style="margin-bottom:12px;">Kamu belum memiliki laporan yang dibuat dengan akun ini.</p>
+        <button class="btn btn-primary btn-sm" onclick="closeMyReportsModal(); openReportModal();">
+          <i data-lucide="plus"></i> Buat laporan pertamamu
+        </button>
+      </div>
+    `);
+  }
+
+  renderItem(item) {
+    return `
+      <div class="my-report-item">
+        <div class="my-report-left">
+          ${this.thumbnail(item)}
+          <div class="my-report-info">
+            <div style="display:flex;align-items:center;gap:8px;">
+              <span class="type-badge ${item.type}" style="position:static;padding:2px 8px;">${item.type}</span>
+              <span class="card-status ${item.status}"><span class="status-dot"></span> ${item.status}</span>
+            </div>
+            <h4>${Html.escape(item.title)}</h4>
+            ${item.verificationBadge()}
+            ${item.rejectNote()}
+            <div class="my-report-meta">
+              ${Html.escape(item.location)} &bull; ${Html.escape(item.date)} &bull; ${Html.escape(item.category)}
+            </div>
           </div>
-          <h4>${escapeHtml(item.title)}</h4>
-          <div class="my-report-meta">
-            ${escapeHtml(item.location)} &bull; ${escapeHtml(item.date)} &bull; ${escapeHtml(item.category)}
-          </div>
-          <div class="my-report-meta">Pelapor: ${escapeHtml(item.authorName)} (${escapeHtml(item.authorEmail)})</div>
-          ${rejectNote(item)}
+        </div>
+
+        <div class="my-report-actions">
+          <button class="btn btn-outline btn-sm" onclick="toggleReportStatus('${item.id}')" title="Ubah status aktif/selesai">
+            <i data-lucide="check-circle-2"></i>
+            ${item.status === 'Active' ? 'Tandai Selesai' : 'Aktifkan Lagi'}
+          </button>
+          <button class="btn btn-outline btn-sm" onclick="openReportModal('${item.id}')" title="Perbarui laporan">
+            <i data-lucide="pencil"></i> Edit
+          </button>
+          <button class="btn btn-danger-outline btn-sm" onclick="deleteMyReport('${item.id}')" title="Hapus laporan">
+            <i data-lucide="trash-2"></i> Hapus
+          </button>
         </div>
       </div>
-      ${adminActionsHtml(item)}
-    </div>
-  `).join('');
+    `;
+  }
 
-  lucide.createIcons();
-}
+  open() {
+    const user = this.app.user;
+    this.app.navbar.closeDropdown();
+    if (!user.isLoggedIn) {
+      this.app.openAuth();
+      return;
+    }
 
-async function verifyReport(id, decision, reason = '') {
-  if (!isAdmin) return;
-  try {
-    await firestore.collection('reports').doc(id).update({
-      verification: decision,
-      rejectReason: reason,
-      verifiedBy: currentUser.email,
-      verifiedAt: Date.now()
-    });
-    closeDetailModal();
-    showToast(decision === 'approved' ? 'Laporan disetujui dan tampil di board.' : 'Laporan ditolak.');
-  } catch (error) {
-    console.error('Gagal memverifikasi laporan:', error);
-    showToast('Verifikasi gagal. Periksa koneksi dan Firestore Rules.');
+    Html.byId('profileHeaderBox').innerHTML = `
+      <div class="profile-avatar-lg" style="background:${user.color}">${user.avatarHtml()}</div>
+      <div>
+        <strong style="font-size:1.08rem;display:block;">${Html.escape(user.name)}</strong>
+        <span style="font-size:0.86rem;color:#5C6B6A;">${Html.escape(user.email)}</span>
+      </div>
+    `;
+    this.render();
+    super.open();
   }
 }
 
-function rejectReport(id) {
-  const reason = prompt('Alasan penolakan (opsional, akan terlihat oleh pelapor):');
-  if (reason === null) return;
-  verifyReport(id, 'rejected', reason.trim());
+/* =========================================================
+   PANEL ADMIN
+========================================================= */
+class AdminModal extends WithList(ModalComponent) {
+  #filter = 'pending';
+
+  constructor(app) {
+    super(app, 'adminModal');
+  }
+
+  render() {
+    const { store } = this.app;
+    Html.byId('adminTabs').innerHTML = VerificationFactory.all().map(state => `
+      <button type="button" class="admin-tab ${this.#filter === state.key ? 'active' : ''}" onclick="setAdminFilter('${state.key}')">${state.tabLabel} (${store.byVerification(state.key).length})</button>
+    `).join('');
+
+    this.renderList(
+      Html.byId('adminList'),
+      store.byVerification(this.#filter),
+      `<div class="empty-state"><p>Tidak ada laporan di kategori ini.</p></div>`
+    );
+  }
+
+  renderItem(item) {
+    return `
+      <div class="my-report-item admin-report-item">
+        <div class="my-report-left" style="cursor:pointer;" onclick="openDetailModal('${item.id}')" title="Lihat detail">
+          ${this.thumbnail(item)}
+          <div class="my-report-info">
+            <div style="display:flex;align-items:center;gap:8px;">
+              <span class="type-badge ${item.type}" style="position:static;padding:2px 8px;">${item.type}</span>
+              ${item.verificationBadge()}
+            </div>
+            <h4>${Html.escape(item.title)}</h4>
+            <div class="my-report-meta">
+              ${Html.escape(item.location)} &bull; ${Html.escape(item.date)} &bull; ${Html.escape(item.category)}
+            </div>
+            <div class="my-report-meta">Pelapor: ${Html.escape(item.authorName)} (${Html.escape(item.authorEmail)})</div>
+            ${item.rejectNote()}
+          </div>
+        </div>
+        ${this.actionsHtml(item)}
+      </div>
+    `;
+  }
+
+  actionsHtml(item, inDetail = false) {
+    const approve = item.state.canApprove()
+      ? `<button class="btn btn-outline btn-sm btn-approve" onclick="verifyReport('${item.id}', 'approved')"><i data-lucide="check"></i> Setujui</button>`
+      : '';
+    const reject = item.state.canReject()
+      ? `<button class="btn btn-outline btn-sm" onclick="rejectReport('${item.id}')"><i data-lucide="x-circle"></i> Tolak</button>`
+      : '';
+    const closeFirst = inDetail ? 'closeDetailModal(); ' : '';
+    return `
+      <div class="my-report-actions admin-actions">
+        ${approve}${reject}
+        <button class="btn btn-danger-outline btn-sm" onclick="${closeFirst}deleteMyReport('${item.id}')"><i data-lucide="trash-2"></i> Hapus</button>
+      </div>`;
+  }
+
+  setFilter(filter) {
+    this.#filter = filter;
+    this.render();
+  }
+
+  open() {
+    this.app.navbar.closeDropdown();
+    if (!this.app.user.isAdmin) return;
+    this.render();
+    super.open();
+  }
 }
+
+/* =========================================================
+   AUTENTIKASI
+========================================================= */
+class AuthService {
+  #auth = null;
+
+  get ready() { return this.#auth !== null; }
+
+  connect() {
+    this.#auth = firebase.auth();
+  }
+
+  onChange(callback) { this.#auth.onAuthStateChanged(callback); }
+  signIn(email, password) { return this.#auth.signInWithEmailAndPassword(email, password); }
+  signInWithGoogle() { return this.#auth.signInWithPopup(new firebase.auth.GoogleAuthProvider()); }
+  signOut() { return this.#auth.signOut(); }
+
+  async signUp(name, email, password) {
+    const credential = await this.#auth.createUserWithEmailAndPassword(email, password);
+    await credential.user.updateProfile({ displayName: name });
+  }
+
+  errorMessage(error) {
+    const messages = {
+      'auth/email-already-in-use': 'Email ini sudah terdaftar. Silakan sign in.',
+      'auth/invalid-email': 'Format email tidak valid.',
+      'auth/weak-password': 'Password minimal 6 karakter.',
+      'auth/user-not-found': 'Akun tidak ditemukan. Silakan sign up.',
+      'auth/wrong-password': 'Password tidak sesuai.',
+      'auth/invalid-credential': 'Email atau password tidak sesuai.',
+      'auth/popup-closed-by-user': 'Login Google dibatalkan.',
+      'auth/unauthorized-domain': 'Domain situs belum diizinkan di Firebase Authentication.'
+    };
+    return messages[error.code] || `Login gagal: ${error.message}`;
+  }
+}
+
+/* =========================================================
+   APLIKASI UTAMA (menghubungkan semua objek)
+========================================================= */
+class CampusTraceApp {
+  user = new GuestUser();
+  auth = new AuthService();
+  repository = null;
+
+  constructor() {
+    this.store = new ReportStore(() => this.refresh());
+    this.navbar = new NavbarView(this);
+    this.board = new BoardView(this);
+    this.stats = new StatsView(this);
+    this.authModal = new AuthModal(this);
+    this.reportModal = new ReportFormModal(this);
+    this.detailModal = new DetailModal(this);
+    this.myReportsModal = new MyReportsModal(this);
+    this.adminModal = new AdminModal(this);
+  }
+
+  start() {
+    Html.byId('itemDate').valueAsDate = new Date();
+    [this.navbar, this.board, this.stats].forEach(view => view.render());
+    this.#setupEvents();
+    lucide.createIcons();
+    this.#initFirebase();
+  }
+
+  #setupEvents() {
+    Html.byId('searchInput').addEventListener('input', () => this.board.render());
+    Html.byId('statusFilter').addEventListener('change', () => this.board.render());
+    Html.byId('categoryFilter').addEventListener('change', () => this.board.render());
+    [this.reportModal, this.detailModal, this.myReportsModal, this.adminModal]
+      .forEach(modal => modal.closeOnBackdrop());
+    document.addEventListener('click', () => this.navbar.closeDropdown());
+  }
+
+  #initFirebase() {
+    const config = window.FIREBASE_CONFIG;
+    const configIsReady = config &&
+      config.apiKey && config.authDomain && config.projectId && config.appId &&
+      !Object.values(config).some(value => String(value).startsWith('ISI_'));
+
+    if (!configIsReady) {
+      this.authModal.render();
+      return;
+    }
+
+    try {
+      if (!firebase.apps.length) firebase.initializeApp(config);
+      this.auth.connect();
+      this.repository = new ReportRepository(firebase.firestore());
+      this.store.watch('public', this.repository.approved());
+      this.auth.onChange(account => this.#handleAuthChange(account));
+    } catch (error) {
+      console.error('Firebase gagal diinisialisasi:', error);
+      Toast.show('Firebase gagal diinisialisasi. Periksa firebase-config.js.');
+    }
+  }
+
+  async #handleAuthChange(account) {
+    this.user = account ? new MemberUser(account) : new GuestUser();
+    this.store.detachPrivate();
+
+    if (account) {
+      try {
+        if (await this.repository.isAdmin(account.uid)) this.user = new AdminUser(account);
+      } catch (error) {
+        console.error('Gagal memeriksa status admin:', error);
+      }
+      if (this.authModal.requestedMode === 'admin' && !this.user.isAdmin) {
+        await this.auth.signOut();
+        Toast.show('Akun ini tidak memiliki akses admin. Gunakan akun admin yang terdaftar.');
+        return;
+      }
+      this.user.subscribeReports(this.repository, this.store);
+    } else {
+      this.myReportsModal.close();
+      this.adminModal.close();
+    }
+
+    this.store.merge();
+    if (this.authModal.isOpen()) {
+      if (account) this.authModal.close();
+      else this.authModal.render(this.authModal.requestedMode === 'admin' ? 'admin-signin' : 'user-chooser');
+    }
+  }
+
+  refresh() {
+    [this.board, this.stats, this.navbar].forEach(view => view.render());
+    if (this.user.isLoggedIn && this.myReportsModal.isOpen()) this.myReportsModal.render();
+    if (this.user.isAdmin && this.adminModal.isOpen()) this.adminModal.render();
+  }
+
+  openAuth(mode = 'user') {
+    if (mode === 'admin' && this.user.isAdmin) {
+      this.adminModal.open();
+      return;
+    }
+    this.authModal.open(mode);
+  }
+
+  async loginWithGoogle() {
+    if (!this.auth.ready) return;
+    try {
+      await this.auth.signInWithGoogle();
+    } catch (error) {
+      Toast.show(this.auth.errorMessage(error));
+    }
+  }
+
+  async logout() {
+    try {
+      await this.auth.signOut();
+      this.myReportsModal.close();
+      Toast.show('Anda telah keluar dari akun.');
+    } catch (error) {
+      Toast.show(this.auth.errorMessage(error));
+    }
+  }
+
+  async toggleStatus(id) {
+    const report = this.store.find(id);
+    if (!report) return;
+    const status = report.nextStatus();
+    try {
+      await this.repository.update(id, { status });
+      Toast.show(`Status diubah menjadi ${status}`);
+    } catch (error) {
+      console.error('Gagal mengubah status laporan:', error);
+      Toast.show('Status gagal diubah. Periksa koneksi dan Firestore Rules.');
+    }
+  }
+
+  async deleteReport(id) {
+    if (!confirm('Yakin ingin menghapus laporan ini secara permanen?')) return;
+    try {
+      await this.repository.delete(id);
+      Toast.show('Laporan berhasil dihapus.');
+    } catch (error) {
+      console.error('Gagal menghapus laporan:', error);
+      Toast.show('Laporan gagal dihapus. Periksa koneksi dan Firestore Rules.');
+    }
+  }
+
+  async verifyReport(id, decision, reason = '') {
+    if (!this.user.isAdmin) return;
+    try {
+      await this.repository.update(id, {
+        verification: decision,
+        rejectReason: reason,
+        verifiedBy: this.user.email,
+        verifiedAt: Date.now()
+      });
+      this.detailModal.close();
+      Toast.show(VerificationFactory.from(decision).decisionMessage);
+    } catch (error) {
+      console.error('Gagal memverifikasi laporan:', error);
+      Toast.show('Verifikasi gagal. Periksa koneksi dan Firestore Rules.');
+    }
+  }
+
+  rejectReport(id) {
+    const reason = prompt('Alasan penolakan (opsional, akan terlihat oleh pelapor):');
+    if (reason === null) return;
+    this.verifyReport(id, 'rejected', reason.trim());
+  }
+
+  closeAllViews() {
+    [this.reportModal, this.detailModal, this.myReportsModal, this.authModal, this.adminModal]
+      .forEach(modal => modal.close());
+  }
+}
+
+/* =========================================================
+   JEMBATAN KE HTML
+   index.html memakai onclick="namaFungsi()", jadi nama fungsi
+   lama dipertahankan agar HTML tidak perlu diubah.
+========================================================= */
+const app = new CampusTraceApp();
+document.addEventListener('DOMContentLoaded', () => app.start());
+
+function openAuthModal(mode) { app.openAuth(mode); }
+function closeAuthModal() { app.authModal.close(); }
+function renderMainAuthForm(mode) { app.authModal.render(mode); }
+function loginWithGoogle() { app.loginWithGoogle(); }
+function logoutUser() { app.logout(); }
+function toggleProfileDropdown(event) { event.stopPropagation(); app.navbar.toggleDropdown(); }
+function closeDropdown() { app.navbar.closeDropdown(); }
+function resetFilters() { app.board.reset(); }
+function openReportModal(editId) { app.reportModal.open(editId); }
+function closeReportModal() { app.reportModal.close(); }
+function setReportType(type) { app.reportModal.setType(type); }
+function clearImageUpload() { app.reportModal.clearImage(); }
+function openMyReportsModal() { app.myReportsModal.open(); }
+function closeMyReportsModal() { app.myReportsModal.close(); }
+function toggleReportStatus(id) { app.toggleStatus(id); }
+function deleteMyReport(id) { app.deleteReport(id); }
+function openDetailModal(id) { app.detailModal.open(id); }
+function closeDetailModal() { app.detailModal.close(); }
+function closeAllViews() { app.closeAllViews(); }
+function openAdminModal() { app.adminModal.open(); }
+function closeAdminModal() { app.adminModal.close(); }
+function setAdminFilter(filter) { app.adminModal.setFilter(filter); }
+function verifyReport(id, decision, reason) { app.verifyReport(id, decision, reason); }
+function rejectReport(id) { app.rejectReport(id); }
